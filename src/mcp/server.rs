@@ -3501,6 +3501,7 @@ impl McpServer {
         });
 
         let mut arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+        let reads_live_file = super::index_build::reads_live_file(tool_name, &arguments);
 
         // Request-side cost of this call (tool name + arguments + JSON-RPC
         // framing) — computed before graph selectors or qualified IDs are
@@ -3738,7 +3739,8 @@ impl McpServer {
             let quality_comparison = tool_name == "tokensave_branch_diff"
                 && arguments.get("quality").and_then(Value::as_bool) == Some(true);
             let freshness = crate::profile::span(McpPhase::Freshness);
-            if !quality_comparison
+            if !reads_live_file
+                && !quality_comparison
                 && runtime_lease
                     .as_ref()
                     .is_some_and(|lease| !lease.is_switched())
@@ -3749,7 +3751,8 @@ impl McpServer {
             // Evaluate the local project's version-aware reindex on every
             // local path. The atomic once-gate keeps this at most once per
             // session without letting a selected call consume the check.
-            if !quality_comparison
+            if !reads_live_file
+                && !quality_comparison
                 && runtime_lease
                     .as_ref()
                     .is_some_and(|lease| !lease.is_switched())
@@ -3807,7 +3810,6 @@ impl McpServer {
             },
         );
         let baseline = baseline_policy(tool_name, &arguments);
-        let reads_live_file = super::index_build::reads_live_file(tool_name, &arguments);
         let dispatch_outcome = handle_tool_call_with_session(
             dispatch_graph,
             tool_name,
@@ -3843,6 +3845,10 @@ impl McpServer {
                             format!("tool execution failed: {error}"),
                         );
                     }
+                    if reads_live_file {
+                        crate::memstats::record(tool_name);
+                        return JsonRpcResponse::success(id, result.value);
+                    }
 
                     // Selected graphs are read-only and intentionally skip
                     // all local repair, accounting, and current-project
@@ -3865,8 +3871,7 @@ impl McpServer {
                         .as_secs() as i64;
                     let age_secs = now.saturating_sub(last_time);
                     let is_stale = last_time > 0 && age_secs > 3600;
-                    let is_suppressed =
-                        reads_live_file || is_zero_hit_or_diagnostic(tool_name, &result);
+                    let is_suppressed = is_zero_hit_or_diagnostic(tool_name, &result);
 
                     let prev_warned_at = self.selected_age_warnings_at.lock().map_or(0, |map| {
                         map.get(&selected.provenance_root).copied().unwrap_or(0)
@@ -3921,8 +3926,7 @@ impl McpServer {
                     // A build of the selected project is that graph's own
                     // state, so it is reported here too
                     // (tokensave-dev/tokensave-cli#1385).
-                    if !reads_live_file
-                        && super::index_build::applies_to(tool_name)
+                    if super::index_build::applies_to(tool_name)
                         && crate::tokensave::sync_in_progress(selected.cg.project_root())
                     {
                         super::index_build::annotate(&mut result.value);
@@ -3984,7 +3988,7 @@ impl McpServer {
                 // treating the rest of the response as authoritative.
                 // Replaces the previous all-or-nothing "STALE INDEX"
                 // warning that made agents distrust the entire answer.
-                if !result.touched_files.is_empty() {
+                if !reads_live_file && !result.touched_files.is_empty() {
                     let stale_files = cg.check_file_staleness(&result.touched_files).await;
                     if !stale_files.is_empty() {
                         let still_stale = match cg.sync_if_stale(&stale_files).await {
@@ -4023,6 +4027,7 @@ impl McpServer {
                 if let Some(warning) = runtime_lease
                     .as_ref()
                     .and_then(BranchLease::freshness_warning)
+                    .filter(|_| !reads_live_file)
                 {
                     let warning = format!("WARNING: {warning}");
                     if let Some(content) = result
@@ -4063,7 +4068,7 @@ impl McpServer {
                 }
 
                 // Warn if serving from a fallback (ancestor) branch DB.
-                if let Some(warning) = cg.fallback_warning() {
+                if let Some(warning) = cg.fallback_warning().filter(|_| !reads_live_file) {
                     let warning = format!("WARNING: {warning}");
                     if let Some(content) = result
                         .value
@@ -4089,7 +4094,7 @@ impl McpServer {
                 // sync metadata even though no file gets a fresh `indexed_at`,
                 // so a per-file fallback fires the warning forever on quiet
                 // repos (#86).
-                {
+                if !reads_live_file {
                     let last_time = cg.last_sync_timestamp().await;
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -4097,8 +4102,7 @@ impl McpServer {
                         .as_secs() as i64;
                     let age_secs = now.saturating_sub(last_time);
                     let is_stale = last_time > 0 && age_secs > 3600;
-                    let is_suppressed =
-                        reads_live_file || is_zero_hit_or_diagnostic(tool_name, &result);
+                    let is_suppressed = is_zero_hit_or_diagnostic(tool_name, &result);
 
                     let should_warn = if should_emit_index_age_warning(
                         self.last_local_age_warning_at.load(Ordering::Acquire),
@@ -4986,6 +4990,7 @@ mod index_build_tests {
                 }
                 let response = call_tool(&server, "tokensave_read", args).await;
                 assert_ne!(response["isError"], true, "{response}");
+                assert!(response.get("graph_stale").is_none(), "{response}");
                 assert!(
                     response["content"][0]["text"]
                         .as_str()
