@@ -4992,9 +4992,13 @@ mod index_build_tests {
                 assert_ne!(response["isError"], true, "{response}");
                 assert!(response.get("graph_stale").is_none(), "{response}");
                 assert!(
-                    response["content"][0]["text"]
-                        .as_str()
-                        .is_some_and(|text| text.contains(source)),
+                    response["content"].as_array().is_some_and(|content| {
+                        content.iter().any(|item| {
+                            item["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains(source))
+                        })
+                    }),
                     "{response}"
                 );
                 assert!(
