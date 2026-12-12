@@ -3501,6 +3501,7 @@ impl McpServer {
         });
 
         let mut arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+        let reads_live_file = super::index_build::reads_live_file(tool_name, &arguments);
 
         // Request-side cost of this call (tool name + arguments + JSON-RPC
         // framing) — computed before graph selectors or qualified IDs are
@@ -3738,7 +3739,8 @@ impl McpServer {
             let quality_comparison = tool_name == "tokensave_branch_diff"
                 && arguments.get("quality").and_then(Value::as_bool) == Some(true);
             let freshness = crate::profile::span(McpPhase::Freshness);
-            if !quality_comparison
+            if !reads_live_file
+                && !quality_comparison
                 && runtime_lease
                     .as_ref()
                     .is_some_and(|lease| !lease.is_switched())
@@ -3749,7 +3751,8 @@ impl McpServer {
             // Evaluate the local project's version-aware reindex on every
             // local path. The atomic once-gate keeps this at most once per
             // session without letting a selected call consume the check.
-            if !quality_comparison
+            if !reads_live_file
+                && !quality_comparison
                 && runtime_lease
                     .as_ref()
                     .is_some_and(|lease| !lease.is_switched())
@@ -3841,6 +3844,10 @@ impl McpServer {
                             ErrorCode::InternalError,
                             format!("tool execution failed: {error}"),
                         );
+                    }
+                    if reads_live_file {
+                        crate::memstats::record(tool_name);
+                        return JsonRpcResponse::success(id, result.value);
                     }
 
                     // Selected graphs are read-only and intentionally skip
@@ -3981,7 +3988,7 @@ impl McpServer {
                 // treating the rest of the response as authoritative.
                 // Replaces the previous all-or-nothing "STALE INDEX"
                 // warning that made agents distrust the entire answer.
-                if !result.touched_files.is_empty() {
+                if !reads_live_file && !result.touched_files.is_empty() {
                     let stale_files = cg.check_file_staleness(&result.touched_files).await;
                     if !stale_files.is_empty() {
                         let still_stale = match cg.sync_if_stale(&stale_files).await {
@@ -4020,6 +4027,7 @@ impl McpServer {
                 if let Some(warning) = runtime_lease
                     .as_ref()
                     .and_then(BranchLease::freshness_warning)
+                    .filter(|_| !reads_live_file)
                 {
                     let warning = format!("WARNING: {warning}");
                     if let Some(content) = result
@@ -4036,7 +4044,11 @@ impl McpServer {
                 // below is partial, and silence would present it as whole.
                 // The gap belongs to the startup handle, so it is shown only
                 // while that handle is served.
-                if let Some(gap) = self.completeness.current().filter(|_| !lease_switched) {
+                if let Some(gap) = self
+                    .completeness
+                    .current()
+                    .filter(|_| !lease_switched && !reads_live_file)
+                {
                     if let Some(obj) = result.value.as_object_mut() {
                         let meta = obj.entry("_meta").or_insert_with(|| json!({}));
                         if let Some(meta_obj) = meta.as_object_mut() {
@@ -4056,7 +4068,7 @@ impl McpServer {
                 }
 
                 // Warn if serving from a fallback (ancestor) branch DB.
-                if let Some(warning) = cg.fallback_warning() {
+                if let Some(warning) = cg.fallback_warning().filter(|_| !reads_live_file) {
                     let warning = format!("WARNING: {warning}");
                     if let Some(content) = result
                         .value
@@ -4069,7 +4081,8 @@ impl McpServer {
 
                 // Warn while another process holds the sync lock: the graph
                 // may still be missing symbols (tokensave-dev/tokensave-cli#1385).
-                if super::index_build::applies_to(tool_name)
+                if !reads_live_file
+                    && super::index_build::applies_to(tool_name)
                     && crate::tokensave::sync_in_progress(cg.project_root())
                 {
                     super::index_build::annotate(&mut result.value);
@@ -4081,7 +4094,7 @@ impl McpServer {
                 // sync metadata even though no file gets a fresh `indexed_at`,
                 // so a per-file fallback fires the warning forever on quiet
                 // repos (#86).
-                {
+                if !reads_live_file {
                     let last_time = cg.last_sync_timestamp().await;
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -4650,7 +4663,7 @@ mod default_footprint_tests {
     /// once per session, so this is the fixed context cost of a default
     /// install. Raise it only with a reason stated in the pull request, and
     /// update the report.
-    const DEFAULT_FOOTPRINT_BYTES: usize = 22_834;
+    const DEFAULT_FOOTPRINT_BYTES: usize = 20_856;
 
     /// The default footprint: the core toolset with no area revealed, and the
     /// instructions with savings reporting off and no sibling projects. The
@@ -4853,7 +4866,7 @@ mod default_footprint_tests {
     /// every model turn, so they are the per-turn cost the agent benchmark of
     /// tokensave-dev/tokensave-cli#1367 measured. Raise it only with a reason
     /// stated in the pull request, and update the report.
-    const ALWAYS_LOAD_FOOTPRINT_BYTES: usize = 7_082;
+    const ALWAYS_LOAD_FOOTPRINT_BYTES: usize = 5_022;
 
     #[test]
     fn the_always_loaded_schemas_stay_within_their_byte_budget() {
@@ -4938,17 +4951,65 @@ mod index_build_tests {
     }
 
     async fn call_files_with(server: &Arc<McpServer>, arguments: Value) -> Value {
+        call_tool(server, "tokensave_files", arguments).await
+    }
+
+    async fn call_tool(server: &Arc<McpServer>, name: &str, arguments: Value) -> Value {
         let request: JsonRpcRequest = serde_json::from_value(json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {"name": "tokensave_files", "arguments": arguments}
+            "params": {"name": name, "arguments": arguments}
         }))
         .expect("valid request");
         let response = Box::pin(server.handle_request(&request))
             .await
             .expect("a response");
         serde_json::to_value(response).expect("serializable response")["result"].clone()
+    }
+
+    #[tokio::test]
+    async fn live_release_file_reads_need_no_retry_during_index_build() {
+        let project = tempfile::tempdir().expect("project");
+        let other = tempfile::tempdir().expect("selected project");
+        let server = McpServer::new(indexed_project(project.path()).await, None).await;
+        drop(indexed_project(other.path()).await);
+
+        for (root, graph_root) in [(project.path(), None), (other.path(), Some(other.path()))] {
+            std::fs::create_dir_all(root.join(".github/workflows")).expect("create workflows");
+            let files = [
+                (".github/workflows/release-smoke.yml", "name: Release smoke"),
+                ("RELEASE-SMOKE.md", "# Release smoke"),
+            ];
+            let _lock = crate::tokensave::try_acquire_sync_lock(root).expect("take sync lock");
+            for (file, source) in files {
+                std::fs::write(root.join(file), format!("{source}\n")).expect("write fixture");
+                let mut args = json!({"file": file, "mode": "lines", "lines": "1"});
+                if let Some(graph_root) = graph_root {
+                    args["graph_root"] = json!(graph_root);
+                }
+                let response = call_tool(&server, "tokensave_read", args).await;
+                assert_ne!(response["isError"], true, "{response}");
+                assert!(response.get("graph_stale").is_none(), "{response}");
+                assert!(
+                    response["content"].as_array().is_some_and(|content| {
+                        content.iter().any(|item| {
+                            item["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains(source))
+                        })
+                    }),
+                    "{response}"
+                );
+                assert!(
+                    response["_meta"]
+                        .get(super::super::index_build::RESULT_META_KEY)
+                        .is_none(),
+                    "{response}"
+                );
+            }
+        }
+        server.shutdown().await;
     }
 
     /// tokensave-dev/tokensave-cli#1385: a result served while another
