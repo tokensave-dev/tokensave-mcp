@@ -35,7 +35,16 @@ pub(super) async fn install(conn: &Connection) -> Result<()> {
         }
     }
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS claude_tool_calls (
+        // Legacy binaries update just the offset and mtime on conflict.
+        // Invalidate their new prefix even when the previous scan tracked calls.
+        "CREATE TRIGGER IF NOT EXISTS invalidate_claude_cursor
+         AFTER UPDATE OF byte_offset, mtime ON parse_offsets
+         WHEN NEW.claude_calls_tracked != 0
+              AND (NEW.byte_offset != OLD.byte_offset OR NEW.mtime != OLD.mtime)
+         BEGIN
+            UPDATE parse_offsets SET claude_calls_tracked = 0 WHERE file_path = NEW.file_path;
+         END;
+         CREATE TABLE IF NOT EXISTS claude_tool_calls (
             call_key BLOB PRIMARY KEY,
             message_id TEXT NOT NULL,
             credited INTEGER NOT NULL DEFAULT 0
@@ -94,10 +103,10 @@ impl GlobalDb {
 
     /// Save a cursor after registering the calls in every preceding record.
     pub async fn set_claude_cursor(&self, path: &str, offset: u64, mtime: u64) -> Result<()> {
+        // Replace atomically so the legacy UPDATE trigger does not clear tracking.
         self.conn.execute(
-            "INSERT INTO parse_offsets (file_path, byte_offset, mtime, claude_calls_tracked)
-             VALUES (?1, ?2, ?3, 1)
-             ON CONFLICT(file_path) DO UPDATE SET byte_offset = ?2, mtime = ?3, claude_calls_tracked = 1",
+            "INSERT OR REPLACE INTO parse_offsets (file_path, byte_offset, mtime, claude_calls_tracked)
+             VALUES (?1, ?2, ?3, 1)",
             params![path, db_integer(offset)?, db_integer(mtime)?],
         ).await?;
         Ok(())
@@ -201,6 +210,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_writer_invalidates_call_tracking_until_backfill() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = GlobalDb::open_at(&dir.path().join("global.db"))
+            .await
+            .unwrap();
+        db.set_claude_cursor("file", 10, 1).await.unwrap();
+        db.set_claude_cursor("file", 20, 2).await.unwrap();
+        assert!(db.claude_cursor("file").await.unwrap().calls_tracked);
+
+        // Older binaries update only these two columns on conflict.
+        db.set_parse_offset("file", 30, 2).await;
+        assert_eq!(
+            db.claude_cursor("file").await.unwrap(),
+            ClaudeCursor {
+                offset: 30,
+                mtime: 2,
+                calls_tracked: false,
+            }
+        );
+        db.set_claude_cursor("file", 30, 2).await.unwrap();
+        assert!(db.claude_cursor("file").await.unwrap().calls_tracked);
+        db.set_parse_offset("file", 30, 3).await;
+        assert!(!db.claude_cursor("file").await.unwrap().calls_tracked);
+    }
+
+    #[tokio::test]
+    async fn failed_turn_insert_is_retryable_and_distinct_from_a_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = GlobalDb::open_at(&dir.path().join("global.db"))
+            .await
+            .unwrap();
+        let mut message = turn("first", "session");
+        let calls = ["a".to_owned()];
+        // SQLite binds NaN as NULL, violating the cost column's constraint.
+        message.cost_usd = f64::NAN;
+        assert!(db.record_claude_turn(&message, &calls).await.is_err());
+        message.cost_usd = 0.0;
+        assert!(db.record_claude_turn(&message, &calls).await.unwrap());
+        assert!(!db.record_claude_turn(&message, &calls).await.unwrap());
+        assert!(db
+            .record_claude_tool_result("project", "session", "a", 2)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
     async fn concurrent_readers_credit_each_call_once_across_reopens() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("global.db");
@@ -223,11 +278,19 @@ mod tests {
             .record_claude_tool_result("project", "session", "a", 0)
             .await
             .unwrap());
-        let (one, two) = tokio::join!(
-            db.record_claude_tool_result("project", "session", "a", 2),
-            other.record_claude_tool_result("project", "session", "a", 2)
-        );
-        assert_ne!(one.unwrap(), two.unwrap());
+        let start = std::sync::Barrier::new(2);
+        let runtime = tokio::runtime::Handle::current();
+        let credit = |connection: &GlobalDb| {
+            start.wait();
+            runtime
+                .block_on(connection.record_claude_tool_result("project", "session", "a", 2))
+                .unwrap()
+        };
+        std::thread::scope(|scope| {
+            let one = scope.spawn(|| credit(&db));
+            let two = scope.spawn(|| credit(&other));
+            assert_ne!(one.join().unwrap(), two.join().unwrap());
+        });
         assert!(!db.record_claude_turn(&turn, &calls).await.unwrap());
         assert!(!db
             .record_claude_tool_result("project", "session", "a", 5)

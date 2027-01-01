@@ -43,7 +43,8 @@ machine.
   in the same statement that marks the result processed. Existing aggregate
   sizes remain a lower bound while rebuilding from distinct calls. After a
   successful scan, save the last complete position with `set_claude_cursor`.
-  A failed scan can retry from the previous cursor.
+  A failed scan can retry from the previous cursor. If an older client changes
+  the offset or timestamp, the next scan must backfill the prefix again.
 
 Project keys go through `normalize_project_key`, so every spelling of one
 directory shares a row: relative forms and trailing separators are resolved,

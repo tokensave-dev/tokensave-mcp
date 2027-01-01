@@ -789,11 +789,12 @@ impl GlobalDb {
         let changed = self
             .conn
             .execute(
-                "INSERT OR IGNORE INTO turns
+                "INSERT INTO turns
                  (message_id, project_hash, session_id, model, timestamp,
                   input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,
                   cost_usd, category, tool_names, agent, credits)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(message_id) DO NOTHING",
                 params![
                     turn.message_id.clone(),
                     turn.project_hash.clone(),
