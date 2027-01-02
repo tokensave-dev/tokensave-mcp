@@ -35,6 +35,9 @@ pub(super) async fn handle_status(
     let mut output: Value = serde_json::to_value(&stats).unwrap_or(json!({}));
     output["project_root"] = json!(cg.project_root().to_string_lossy());
     output["version"] = json!(crate::host::version());
+    if let Some(report) = last_integrity_check(cg.db_path()).await {
+        output["last_integrity_check"] = json!(report);
+    }
     if let Some(routes) = cg.db().rails_route_status().await? {
         output["rails_routes"] = routes;
     }
@@ -156,6 +159,34 @@ pub(super) async fn handle_status(
         }),
         touched_files: vec![],
     })
+}
+
+/// Reads the persisted report for the already selected database. Historical
+/// diagnostics are optional and do not determine the current graph's status.
+async fn last_integrity_check(database: PathBuf) -> Option<crate::db_integrity::Report> {
+    tokio::task::spawn_blocking(move || {
+        let mut report_path = database.as_os_str().to_os_string();
+        report_path.push(".integrity.json");
+        // Project state may contain a symlink to an unrelated report.
+        if !std::fs::symlink_metadata(report_path).ok()?.is_file() {
+            return None;
+        }
+        let mut report = crate::db_integrity::status(&database).ok()?;
+        // Every string comes from a file on disk, so none has a trusted length.
+        // Together the limits keep the report to about a third of a response,
+        // so it cannot push the rest of the status out.
+        report
+            .outcome
+            .truncate(report.outcome.floor_char_boundary(64));
+        report.diagnostics.truncate(20);
+        for diagnostic in &mut report.diagnostics {
+            diagnostic.truncate(diagnostic.floor_char_boundary(256));
+        }
+        Some(report)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Describes what a listed file holds, for the `tokensave_files` rendering.
@@ -2569,6 +2600,47 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("init project: {e}"));
         (dir, cg)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn status_reports_last_integrity_outcome_without_rewriting_history() {
+        let (_dir, cg) = make_read_fixture().await;
+        let status = async || {
+            let response = super::handle_status(&cg, None, None, true)
+                .await
+                .expect("project status");
+            serde_json::from_str::<Value>(text_body(&response.value)).expect("decode status")
+        };
+        assert!(status().await.get("last_integrity_check").is_none());
+
+        let mut report_path = cg.db_path().into_os_string();
+        report_path.push(".integrity.json");
+        let body = r#"{"started_at":10,"finished_at":null,"outcome":"running","full":false,"diagnostics":[]}"#;
+        std::fs::write(&report_path, body).expect("save interrupted check");
+        let output = status().await;
+        assert_eq!(output["last_integrity_check"]["started_at"], 10);
+        assert_eq!(output["last_integrity_check"]["outcome"], "interrupted");
+        assert_eq!(
+            std::fs::read_to_string(&report_path).expect("saved report"),
+            body
+        );
+
+        // A two-byte character straddles each limit, so a cut at the raw byte
+        // offset would panic.
+        let oversized = json!({
+            "started_at": 10,
+            "finished_at": 11,
+            "outcome": format!("x{}", "é".repeat(5000)),
+            "full": false,
+            "diagnostics": vec![format!("x{}", "é".repeat(5000)); 50],
+        });
+        std::fs::write(&report_path, oversized.to_string()).expect("save oversized check");
+        let output = status().await;
+        let report = &output["last_integrity_check"];
+        assert_eq!(report["outcome"].as_str().map(str::len), Some(63));
+        assert_eq!(report["diagnostics"].as_array().map(Vec::len), Some(20));
+        assert_eq!(report["diagnostics"][0].as_str().map(str::len), Some(255));
     }
 
     #[tokio::test]
