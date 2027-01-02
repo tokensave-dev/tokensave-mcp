@@ -24,6 +24,25 @@ that tests call with an explicit `HookEnv`.
 All of them share `evaluate_hook_decision_core`, so the classification is the
 same for every agent; only delivery differs.
 
+## Experimental adaptive retrieval
+
+Set `TOKENSAVE_ADAPTIVE_RETRIEVAL=1` in the hook process to allow native
+searches, paths and reads without probing the graph. Explicit Claude strict
+Grep still takes priority. The existing hook opt-out suppresses guidance.
+
+On hosts supporting additional context, short Agent or Task requests such as
+“who calls send_message?” can receive one optional tool suggestion. The hook
+checks the current branch, unique definition, source metadata, exclusions
+and scoped fallback. For calls and impact it checks direct call edges and
+their files, skipping empty or large answers. Cross-file exploration starts
+with eight nodes and no snippets. This cannot prove graph completeness or
+session MCP availability. Keep native results when coverage is uncertain.
+
+The probe waits up to 50 ms. Concurrent probes, timeouts, missing indexes
+and ambiguous requests pass through. Deny-only adapters pass through too.
+Debug events named `retrieval_route` contain a decision and reason without
+paths or queries. Unset the variable to restore the default policy below.
+
 ## Decision flow
 
 ```mermaid

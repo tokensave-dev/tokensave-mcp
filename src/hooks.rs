@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::extraction::{LanguageExtractor, TypeScriptExtractor};
 
+mod adaptive;
 mod codex_claim;
 mod constants;
 mod powershell;
@@ -263,7 +264,7 @@ pub fn evaluate_antigravity_pre_tool_use_with_env(raw: &str, env: &HookEnv) -> S
     let Ok(event) = serde_json::from_str::<Value>(raw) else {
         return build_antigravity_allow_message();
     };
-    if antigravity_user_requested_native_search(&event) {
+    if adaptive::enabled() || antigravity_user_requested_native_search(&event) {
         return build_antigravity_allow_message();
     }
     let env = env.for_event(&event);
@@ -524,6 +525,14 @@ fn evaluate_pre_tool_use_event(
     };
     let env = env.for_event(&event);
     let tool_input = event.get("tool_input").unwrap_or(&event);
+    if adaptive::enabled() {
+        if strict_grep && event["tool_name"] == "Grep" {
+            return evaluate_grep_tool_input(tool_input, &env)
+                .map(|reason| build_block_message(&reason))
+                .unwrap_or_default();
+        }
+        return adaptive::evaluate(&event, tool_input, &env);
+    }
     if advise_on_bash && event.get("tool_name").and_then(Value::as_str) == Some("Bash") {
         let Some(command) = tool_input.get("command").and_then(Value::as_str) else {
             return String::new();
@@ -628,6 +637,10 @@ pub fn evaluate_hook_decision_with_env(tool_input: &str, env: &HookEnv) -> Strin
 /// differ in how they deliver the event and how they signal the decision —
 /// the classification logic here is identical for all of them.
 fn evaluate_hook_decision_core(tool_input: &str, env: &HookEnv) -> Option<String> {
+    // A deny-only host cannot deliver optional advice.
+    if adaptive::enabled() {
+        return None;
+    }
     let parsed: serde_json::Value =
         serde_json::from_str(tool_input).unwrap_or_else(|_| serde_json::json!({}));
 
@@ -835,6 +848,10 @@ fn record_probe_failure(env: &HookEnv, symbol: &str, failure: ProbeFailure) {
 /// grant, so the next search for the symbol is steered to tokensave again.
 /// State that cannot be read leaves the normal policy in force.
 fn native_fallback_allowed(env: &HookEnv, symbol: &str) -> bool {
+    fallback_allowed(env, symbol, false)
+}
+
+fn fallback_allowed(env: &HookEnv, symbol: &str, on_error: bool) -> bool {
     use crate::search_fallback::NativeDecision;
     let Some(fallback) = search_fallback(env) else {
         return false;
@@ -856,7 +873,7 @@ fn native_fallback_allowed(env: &HookEnv, symbol: &str) -> bool {
         Ok(NativeDecision::PreferTokensave { .. }) => false,
         Err(error) => {
             log_fallback_state_error("decide", &error);
-            false
+            on_error
         }
     }
 }
@@ -3154,7 +3171,7 @@ pub fn evaluate_kiro_pre_tool_use_with_env(
     event_json: &str,
     env: &HookEnv,
 ) -> Option<&'static str> {
-    if env.disable_grep_hook {
+    if adaptive::enabled() || env.disable_grep_hook {
         return None;
     }
     let parsed: Value = serde_json::from_str(event_json).ok()?;
