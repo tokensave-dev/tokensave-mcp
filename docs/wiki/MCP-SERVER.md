@@ -191,3 +191,29 @@ so a tool that returns a few symbol names is not credited with the full
 weight of every file it touched. Request and schema overhead count on the cost
 side. The server records the result in the [Global Registry](GLOBAL-REGISTRY.md)
 in a background task.
+
+## Looking up several symbols
+
+Use `tokensave_search_batch` for up to eight names in the same graph with
+shared filters. Clients using progressive discovery can request the
+`navigate` area. For example, to locate two definitions before checking
+their callers, request
+`{"queries":["parse_event","route_event"],"detail":"minimal","ids":true}`.
+Pass a selected ID to `tokensave_callers` or `tokensave_impact`. For an
+open-ended task, start with `tokensave_context` and bound `max_nodes`.
+
+The optional `detail` argument controls symbol signatures.
+
+| Value | Signatures returned per query |
+| --- | --- |
+| `full` (default) | All available signatures in the existing result window |
+| `minimal` | None |
+| `compact` | First ranked match only |
+| `adaptive` | None for a single exact hit. Otherwise the first if it fits alongside all identities in the group budget. |
+
+Reduced modes reuse successful repeated names within one batch. Groups
+remain in input order. Scores, ranges and requested IDs stay with each
+returned match. Literal search always uses its existing source format.
+Check each group's `truncated` flag. Raise `limit` (up to 20 per group),
+split the batch or narrow the path filters to retrieve more. Use `full`
+for omitted signatures. The tool has no cursor.

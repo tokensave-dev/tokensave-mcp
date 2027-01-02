@@ -400,9 +400,15 @@ fn linked_worktrees_require_opt_in_to_share_the_main_index() {
         let mut explicit = search_fixture();
         explicit["id"] = json!(2);
         explicit["params"]["arguments"]["graph_root"] = json!(main);
+        let batch = json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"tokensave_search_batch","arguments":{
+                "queries":[FIXTURE_SYMBOL,FIXTURE_SYMBOL],"detail":"adaptive"}}});
+        let mut selected = batch.clone();
+        selected["id"] = json!(4);
+        selected["params"]["arguments"]["graph_root"] = json!(main);
         let output = run(
             server(&linked.join("src"), home.path()),
-            &session(&[], &[search_fixture(), explicit]),
+            &session(&[], &[search_fixture(), explicit, batch, selected]),
         );
 
         assert!(output.status.success(), "serve failed: {}", output.stderr);
@@ -417,6 +423,12 @@ fn linked_worktrees_require_opt_in_to_share_the_main_index() {
             output.stderr
         );
         assert!(response(&output.stdout, 1)["error"].is_object());
+        assert!(response(&output.stdout, 3)["error"].is_object());
+        let selected = response(&output.stdout, 4);
+        assert!(
+            selected["result"].to_string().contains(FIXTURE_SYMBOL),
+            "{selected}"
+        );
         let explicit = response(&output.stdout, 2);
         assert!(
             explicit["result"].to_string().contains(FIXTURE_SYMBOL),

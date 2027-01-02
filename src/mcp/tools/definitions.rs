@@ -655,6 +655,11 @@ pub struct CrossAreaReference {
 
 /// Every [`CrossAreaReference`] of the server.
 pub const CROSS_AREA_REFERENCES: &[CrossAreaReference] = &[
+    CrossAreaReference {
+        area: "navigate",
+        with: "Batch via tokensave_search_batch. ",
+        without: "",
+    },
     // The `tokensave_imports` description.
     CrossAreaReference {
         area: "analysis",
@@ -908,7 +913,7 @@ fn def_search() -> ToolDefinition {
     def_always_load(
         "tokensave_search",
         "Search Symbols",
-        "Find symbols by name or keyword. Use .tokensave/queryignore for persistent path exclusions.",
+        "Find symbols. Batch via tokensave_search_batch. Exclude paths in .tokensave/queryignore.",
         json!({
             "type": "object",
             "properties": {
@@ -963,7 +968,7 @@ fn def_search_batch() -> ToolDefinition {
     def(
         "tokensave_search_batch",
         "Batch Search",
-        "Run several symbol or literal searches with shared filters and return ordered JSON results.",
+        "Search multiple names or literals in one call. Ordered JSON groups share filters. Use ids for callers or impact. If truncated, split the batch, raise limit or narrow paths.",
         json!({
             "type": "object",
             "properties": {
@@ -974,6 +979,11 @@ fn def_search_batch() -> ToolDefinition {
                     "items": { "type": "string", "minLength": 1 }
                 },
                 "literal": { "type": "boolean" },
+                "detail": {
+                    "type": "string",
+                    "enum": ["full", "minimal", "compact", "adaptive"],
+                    "description": "Symbol signatures per query: full (default) all, minimal none, compact top hit, adaptive top hit for ambiguous searches if it fits. Literal text unchanged."
+                },
                 "limit": { "type": "integer", "minimum": 1, "maximum": limits::MATCHES },
                 "language": { "type": "string", "description": "Case-insensitive indexed language name, such as Rust." },
                 "path_include": { "type": "array", "items": { "type": "string" } },
