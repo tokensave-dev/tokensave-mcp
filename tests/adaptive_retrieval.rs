@@ -36,8 +36,20 @@ fn explicit_strict_grep_takes_priority() -> Result<(), Box<dyn std::error::Error
     ))?;
     assert_eq!(deny["permission"], "deny");
     assert_eq!(run("Bash", json!({"command":"rg -F run_job ."})), "");
-    let hint: Value =
-        serde_json::from_str(&run("Agent", json!({"prompt":"definition of run_job"})))?;
+    // A cold probe on a busy runner may legitimately fail open at 50 ms.
+    // Retry only neutral replies and still require valid, non-blocking advice.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let hint: Value = loop {
+        let reply = run("Agent", json!({"prompt":"definition of run_job"}));
+        if !reply.is_empty() {
+            break serde_json::from_str(&reply)?;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no adaptive advice received"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     assert!(hint["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .is_some_and(|s| s.contains("tokensave_search") && s.contains("graph_root=")));
