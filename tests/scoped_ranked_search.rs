@@ -214,3 +214,104 @@ async fn filtered_search_reports_no_match_and_truncation() {
         assert_eq!(data["results"][0]["truncated"], truncated, "{data}");
     }
 }
+
+#[tokio::test]
+async fn batch_detail_preserves_ranked_hits_and_exact_literal_text() {
+    let dir = TempDir::new().expect("fixture");
+    for name in ["one", "two"] {
+        fs::write(
+            dir.path().join(format!("{name}.rs")),
+            "pub fn shared(input: usize) -> usize { input }\n",
+        )
+        .expect("shared");
+    }
+    fs::write(
+        dir.path().join("unique.rs"),
+        "pub fn standalone(value: bool) {}\n",
+    )
+    .expect("unique");
+    let ts = TokenSave::init(dir.path()).await.expect("init");
+    ts.index_all().await.expect("index");
+    let search = |args| handle_tool_call(&ts, "tokensave_search_batch", args, None, None);
+    let args = json!({"queries":["shared","standalone","shared"],"ids":true});
+    let full = search(args.clone()).await.expect("default");
+    let reference = payload(&full);
+    assert_eq!(reference["results"][0]["count"], 2);
+    assert_eq!(reference["results"][1]["count"], 1);
+    let literal = json!({"queries":["pub fn shared"],"literal":true, "limit":1});
+    let exact = search(literal.clone()).await.expect("literal");
+    for detail in ["full", "minimal", "compact", "adaptive"] {
+        let mut options = args.clone();
+        options["detail"] = json!(detail);
+        let found = search(options).await.expect("batch");
+        let mut expected = reference.clone();
+        for group in expected["results"].as_array_mut().expect("groups") {
+            let count = group["count"].as_u64().expect("count");
+            for (i, item) in group["matches"]
+                .as_array_mut()
+                .expect("hits")
+                .iter_mut()
+                .enumerate()
+            {
+                assert!(item["id"].is_string() && item["signature"].is_string());
+                if detail == "minimal"
+                    || (detail != "full" && i > 0)
+                    || (detail == "adaptive" && count == 1)
+                {
+                    item.as_object_mut().expect("hit").remove("signature");
+                }
+            }
+        }
+        assert_eq!(payload(&found), expected, "{detail}");
+        assert_eq!(found.touched_files, full.touched_files);
+        let mut options = literal.clone();
+        options["detail"] = json!(detail);
+        assert_eq!(
+            payload(&search(options).await.expect("exact")),
+            payload(&exact)
+        );
+    }
+    let limited = payload(
+        &search(json!({"queries":["shared"],"detail":"adaptive","limit":1}))
+            .await
+            .expect("limited"),
+    );
+    assert_eq!(limited["results"][0]["truncated"], true);
+    assert!(limited["results"][0]["matches"][0]["signature"].is_string());
+    assert!(search(json!({"queries":["shared"],"detail":"typo"}))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn escaped_misses_keep_fallback_guidance_within_the_batch_budget() {
+    let dir = TempDir::new().expect("fixture");
+    fs::write(dir.path().join("lib.rs"), "pub fn example() {}").expect("source");
+    let ts = TokenSave::init(dir.path()).await.expect("init");
+    ts.index_all().await.expect("index");
+    let queries: Vec<_> = (0..8)
+        .map(|i| format!("q{i}{}", "\u{1}".repeat(510)))
+        .collect();
+    let result = handle_tool_call(
+        &ts,
+        "tokensave_search_batch",
+        json!({"queries":queries,"detail":"adaptive"}),
+        None,
+        None,
+    )
+    .await
+    .expect("batch");
+    let blocks = result.value["content"].as_array().expect("content");
+    assert!(
+        blocks
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .map(str::len)
+            .sum::<usize>()
+            <= 15_000
+    );
+    let notes = blocks[1]["text"].as_str().expect("notes");
+    for i in 0..8 {
+        assert!(notes.contains(&format!("queries[{i}]")), "{notes}");
+    }
+}

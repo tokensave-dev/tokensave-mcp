@@ -320,6 +320,19 @@ pub(super) async fn handle_search_batch(
 ) -> Result<ToolResult> {
     use super::super::search_batch_limits as limits;
 
+    let requested = args["detail"].take();
+    let detail = match &requested {
+        Value::Null => "full",
+        Value::String(s) if matches!(s.as_str(), "minimal" | "compact" | "adaptive" | "full") => {
+            s.as_str()
+        }
+        _ => {
+            return Err(TokenSaveError::Config {
+                message: "detail must be minimal, compact, adaptive or full".into(),
+            })
+        }
+    };
+    let reduced = args["literal"] != true && detail != "full";
     let queries = args["queries"].take();
     let queries = queries
         .as_array()
@@ -334,7 +347,10 @@ pub(super) async fn handle_search_batch(
 
     // Reserve envelope space and a share of the response for every query.
     let group_budget = super::super::MAX_RESPONSE_CHARS / (queries.len() + 1);
-    let mut results = Vec::with_capacity(queries.len());
+    let mut results: Vec<Value> = Vec::with_capacity(queries.len());
+    // Reuse only successful symbol groups within this request. Literal reads
+    // see live files, and misses and failures have their own fallback policy.
+    let mut hits = HashMap::<&str, usize>::new();
     let mut touched_files = HashSet::new();
     let mut granted = Vec::new();
     let mut missed_while_building = false;
@@ -348,6 +364,10 @@ pub(super) async fn handle_search_batch(
             );
             continue;
         };
+        if let Some(&index) = hits.get(query) {
+            results.push(results[index].clone());
+            continue;
+        }
         args["query"] = json!(query);
         // Each query follows the single-search fallback policy on its own: a
         // hit leaves no grant, and a non-hit grants that query only (#1336).
@@ -368,6 +388,10 @@ pub(super) async fn handle_search_batch(
             Err(error) => json!({ "error": error.to_string() }),
         };
         group["query"] = json!(query);
+        if reduced && group["count"].as_u64().is_some_and(|n| n > 0) {
+            hits.insert(query, results.len());
+            select_batch_signatures(&mut group, detail, group_budget);
+        }
         while group.to_string().len() > group_budget {
             if let Some(matches) = group["matches"].as_array_mut() {
                 if matches.pop().is_some() {
@@ -391,7 +415,25 @@ pub(super) async fn handle_search_batch(
         vec![json!({ "type": "text", "text": json!({ "results": results }).to_string() })];
     let index_building =
         !granted.is_empty() && crate::tokensave::sync_in_progress(cg.project_root());
-    if let Some(notes) = batch_fallback_notes(&granted, index_building) {
+    if let Some(mut notes) = batch_fallback_notes(&granted, index_building) {
+        // Escaping control characters can expand a 512-byte query sixfold.
+        // Refer to the input positions when the notes exceed their share.
+        if notes.len() + 32 > group_budget {
+            notes.clear();
+            for (query, outcome) in &granted {
+                if let Some(i) = queries.iter().position(|q| q == query.as_str()) {
+                    let _ = writeln!(
+                        notes,
+                        "fallback: queries[{i}] {}. One native grep/rg allowed for this query.",
+                        fallback_reason(*outcome)
+                    );
+                }
+            }
+            notes.push_str("Use tokensave again for every other query.\n");
+            if index_building {
+                notes.push_str(INDEX_BUILDING_NOTE);
+            }
+        }
         content.push(json!({ "type": "text", "text": notes }));
     }
     if missed_while_building {
@@ -401,6 +443,27 @@ pub(super) async fn handle_search_batch(
         value: json!({ "content": content }),
         touched_files,
     })
+}
+
+// Keep ranked identities, ranges, scores and requested IDs ahead of optional
+// signatures. The existing group cap still applies when identities alone overflow.
+fn select_batch_signatures(group: &mut Value, detail: &str, budget: usize) {
+    let unique_exact = group["truncated"] == false
+        && group["count"] == 1
+        && group["matches"][0]["name"] == group["query"];
+    let keep_first = detail == "compact" || (detail == "adaptive" && !unique_exact);
+    if let Some(items) = group["matches"].as_array_mut() {
+        for item in items.iter_mut().skip(usize::from(keep_first)) {
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove("signature");
+            }
+        }
+    }
+    if detail == "adaptive" && keep_first && group.to_string().len() > budget {
+        if let Some(first) = group["matches"][0].as_object_mut() {
+            first.remove("signature");
+        }
+    }
 }
 
 async fn search_one(
@@ -3535,6 +3598,18 @@ mod batch_fallback_tests {
     use super::{batch_fallback_notes, fallback_note, INDEX_BUILDING_NOTE};
     use crate::search_fallback::SearchOutcome;
     use std::path::Path;
+
+    #[test]
+    fn adaptive_drops_a_large_signature_before_a_ranked_hit() {
+        let expected = serde_json::json!({
+            "query":"run", "count":2, "truncated":false,
+            "matches":[{"name":"run","id":"one"},{"name":"run","id":"two"}]
+        });
+        let mut group = expected.clone();
+        group["matches"][0]["signature"] = serde_json::json!("λ".repeat(200));
+        super::select_batch_signatures(&mut group, "adaptive", expected.to_string().len());
+        assert_eq!(group, expected);
+    }
 
     #[test]
     fn notes_name_each_query_and_its_reason() {
