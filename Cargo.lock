@@ -2385,7 +2385,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 [[package]]
 name = "tokensave-core"
 version = "0.1.14"
-source = "git+https://github.com/atontini/tokensave-core.git?rev=1f916890ccdf922657603a41cc98b13026fd126e#1f916890ccdf922657603a41cc98b13026fd126e"
+source = "git+https://github.com/atontini/tokensave-core.git?rev=afcc879a743e0343fbb027574ccba94b6fdeff59#afcc879a743e0343fbb027574ccba94b6fdeff59"
 dependencies = [
  "bincode",
  "cc",

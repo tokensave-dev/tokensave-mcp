@@ -1593,7 +1593,10 @@ const VARIANT_USES_NOTE: &str = "Rust enum variant uses may be incomplete in old
     macro arguments or unqualified paths. Search the text for the variant name to verify.";
 
 fn is_rust_variant(node: &Node) -> bool {
-    node.kind == NodeKind::EnumVariant && node.file_path.ends_with(".rs")
+    node.kind == NodeKind::EnumVariant
+        && Path::new(&node.file_path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
 }
 
 /// [`VARIANT_USES_NOTE`] when `nodes` holds a Rust enum variant.
