@@ -2814,7 +2814,7 @@ struct StrippedCommand<'a> {
 }
 
 /// Peel leading noise that hides a code search: the `rtk`/`sudo`/`time`/`nice`
-/// wrappers, `NAME=value` environment assignments, and a leading `cd … &&` /
+/// wrappers (with RTK's flags and its `proxy` or `bypass` form), `NAME=value` environment assignments, and a leading `cd … &&` /
 /// `cd … ;` prefix. Applied repeatedly so combinations unwrap (for example
 /// `cd src && FOO=1 grep …`). A pipeline (`… | grep`) is intentionally NOT
 /// unwrapped, so piped grep still passes through. An inline
@@ -2831,6 +2831,9 @@ fn strip_command_prefixes(command: &str) -> StrippedCommand<'_> {
         for prefix in ["rtk ", "sudo ", "time ", "nice "] {
             if let Some(after) = rest.strip_prefix(prefix) {
                 rest = after.trim_start();
+                if prefix == "rtk " {
+                    rest = strip_rtk_options(rest);
+                }
                 advanced = true;
             }
         }
@@ -2864,6 +2867,25 @@ fn strip_command_prefixes(command: &str) -> StrippedCommand<'_> {
             };
         }
     }
+}
+
+/// Skip RTK's global flags and the subcommands that run a command unfiltered:
+/// `proxy`, renamed `bypass`. The command that runs follows them.
+fn strip_rtk_options(mut rest: &str) -> &str {
+    const OPTIONS: [&str; 8] = [
+        "-v ",
+        "-vv ",
+        "-vvv ",
+        "--verbose ",
+        "--ultra-compact ",
+        "--skip-env ",
+        "proxy ",
+        "bypass ",
+    ];
+    while let Some(after) = OPTIONS.iter().find_map(|option| rest.strip_prefix(option)) {
+        rest = after.trim_start();
+    }
+    rest
 }
 
 /// Mirror `HookEnv::from_runtime`'s truthiness for `TOKENSAVE_DISABLE_GREP_HOOK`:
@@ -4551,5 +4573,42 @@ mod prompt_submit_deadline_tests {
             reset_local_counter_within(dir.path().to_path_buf(), PROMPT_SUBMIT_DEADLINE).await;
 
         assert_eq!(outcome, CounterReset::Failed);
+    }
+}
+
+#[cfg(test)]
+mod rtk_wrapper_tests {
+    use super::strip_command_prefixes;
+
+    #[test]
+    fn peels_rtk_flags_and_its_unfiltered_forms() {
+        for command in [
+            "rtk grep x src",
+            "rtk proxy grep x src",
+            "rtk bypass grep x src",
+            "rtk -v grep x src",
+            "rtk -vv proxy grep x src",
+            "rtk bypass --skip-env grep x src",
+            "rtk --ultra-compact grep x src",
+            "sudo rtk proxy grep x src",
+        ] {
+            assert_eq!(
+                strip_command_prefixes(command).rest,
+                "grep x src",
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_what_rtk_does_not_run_as_written() {
+        for (command, rest) in [
+            ("proxy grep x", "proxy grep x"),
+            ("rtk run 'grep x'", "run 'grep x'"),
+            ("rtk gain", "gain"),
+            ("sudo -v grep x", "-v grep x"),
+        ] {
+            assert_eq!(strip_command_prefixes(command).rest, rest, "{command}");
+        }
     }
 }
