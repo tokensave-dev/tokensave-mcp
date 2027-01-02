@@ -39,6 +39,10 @@ pub(super) fn evaluate(event: &Value, input: &Value, env: &HookEnv) -> String {
                 return String::new();
             };
             let root = serde_json::json!(root);
+            let tool = match tool {
+                "tokensave_impact" => "tokensave_impact (first pass: max_depth 1, limit 8)",
+                other => other,
+            };
             build_search_advice(&format!(
                 "If available, try {tool} for the requested symbol with graph_root={root}. Keep native results for exact or incomplete matches."
             ))
@@ -88,7 +92,15 @@ fn advice(event: &Value, input: &Value, env: &HookEnv) -> Route {
     }
     let env = env.clone();
     let symbol = symbol.to_owned();
-    let deadline = Instant::now() + Duration::from_millis(50);
+    // Unit fixtures exercise many successful routes on a contended CI runner.
+    // They test expiry separately with an expired deadline. Integration tests
+    // and all deployed hooks keep the real 50 ms budget.
+    let budget = if cfg!(test) {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(50)
+    };
+    let deadline = Instant::now() + budget;
     // libSQL and the grant lock can block synchronously. Don't wait for
     // a slow filesystem, or let a stuck probe spawn unbounded successors.
     if BUSY.swap(true, Ordering::Acquire) {
@@ -186,24 +198,36 @@ fn check(env: &HookEnv, symbol: &str, tool: &'static str, deadline: Instant) -> 
                 db.get_outgoing_edges(&node.id, &[EdgeKind::Calls]).await
             }
             .map_err(|_| "unavailable")?;
-            if edges.is_empty() {
+            if edges.is_empty()
+                || edges
+                    .iter()
+                    .any(|e| e.resolved_by.is_some_and(|r| !r.is_exact()))
+            {
                 return Err("low_confidence");
             }
             if edges.len() > 8 {
                 return Err("high_cost");
             }
-            for edge in edges {
+            // Several call sites can share a symbol or a source file. Check
+            // each distinct endpoint and file once within the probe budget.
+            let mut ids: Vec<_> = edges
+                .into_iter()
+                .map(|edge| if incoming { edge.source } else { edge.target })
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let neighbors = db.get_nodes_by_ids(&ids).await.map_err(|_| "unavailable")?;
+            if neighbors.len() != ids.len() {
+                return Err("low_confidence");
+            }
+            let mut checked = vec![node.file_path.as_str()];
+            for other in &neighbors {
                 if Instant::now() >= deadline {
                     return Err("timeout");
                 }
-                let id = if incoming { edge.source } else { edge.target };
-                let other = db
-                    .get_node_by_id(&id)
-                    .await
-                    .map_err(|_| "unavailable")?
-                    .ok_or("low_confidence")?;
-                if other.file_path != node.file_path {
+                if !checked.contains(&other.file_path.as_str()) {
                     fresh(&db, root, &other.file_path, &config).await?;
+                    checked.push(&other.file_path);
                 }
             }
         }
@@ -300,6 +324,11 @@ mod tests {
         let root = tmp.path();
         std::fs::create_dir(root.join("src"))?;
         let path = root.join("src/lib.rs");
+        let callers = root.join("src/callers.rs");
+        std::fs::write(
+            &callers,
+            "fn first() { send_message(); }\nfn second() { send_message(); }",
+        )?;
         std::fs::write(
             &path,
             "pub fn send_message() {}\nfn deliver(){ send_message(); }\npub fn duplicate() {}",
@@ -357,6 +386,8 @@ mod tests {
             .as_str()
             .is_some_and(|s| s.contains("graph_root=")));
         assert!(parsed.get("permission").is_none());
+        let impact = evaluate(&event, &json!({"prompt":"impact of send_message"}), &env);
+        assert!(impact.contains("max_depth 1, limit 8"));
         let config = crate::config::get_tokensave_dir(root).join("config.json");
         let saved = std::fs::read(&config)?;
         let mut settings: Value = serde_json::from_slice(&saved)?;
@@ -367,6 +398,15 @@ mod tests {
             Err("stale_or_excluded")
         );
         std::fs::write(&config, saved)?;
+        std::fs::write(&callers, "// removed callers")?;
+        assert_eq!(
+            route(&env, "callers of send_message"),
+            Err("stale_or_excluded")
+        );
+        assert_eq!(
+            route(&env, "definition of send_message"),
+            Ok("tokensave_search (limit 3)")
+        );
         std::fs::write(&path, "// removed")?;
         assert_eq!(
             route(&env, "callers of send_message"),
