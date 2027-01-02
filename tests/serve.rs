@@ -425,10 +425,22 @@ fn linked_worktrees_require_opt_in_to_share_the_main_index() {
         assert!(response(&output.stdout, 1)["error"].is_object());
         assert!(response(&output.stdout, 3)["error"].is_object());
         let selected = response(&output.stdout, 4);
-        assert!(
-            selected["result"].to_string().contains(FIXTURE_SYMBOL),
-            "{selected}"
-        );
+        let batch = selected["result"]["content"]
+            .as_array()
+            .expect("content")
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .find_map(|text| {
+                serde_json::from_str::<Value>(text)
+                    .ok()
+                    .filter(|v| v["results"].is_array())
+            })
+            .expect("batch payload");
+        let groups = batch["results"].as_array().expect("groups");
+        assert_eq!(groups.len(), 2);
+        for group in groups {
+            assert_eq!(group["matches"][0]["name"], FIXTURE_SYMBOL, "{group}");
+        }
         let explicit = response(&output.stdout, 2);
         assert!(
             explicit["result"].to_string().contains(FIXTURE_SYMBOL),
