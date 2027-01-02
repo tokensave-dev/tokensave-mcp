@@ -34,7 +34,8 @@ On hosts supporting additional context, short Agent or Task requests such as
 “who calls send_message?” can receive one optional tool suggestion. The hook
 checks the current branch, unique definition, source metadata, exclusions
 and scoped fallback. For calls and impact it checks direct call edges and
-their files, skipping empty or large answers. Cross-file exploration starts
+their files, skipping empty, heuristic or large answers. Impact advice starts
+with one hop and at most eight results. Cross-file exploration starts
 with eight nodes and no snippets. This cannot prove graph completeness or
 session MCP availability. Keep native results when coverage is uncertain.
 

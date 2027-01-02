@@ -39,6 +39,10 @@ pub(super) fn evaluate(event: &Value, input: &Value, env: &HookEnv) -> String {
                 return String::new();
             };
             let root = serde_json::json!(root);
+            let tool = match tool {
+                "tokensave_impact" => "tokensave_impact (first pass: max_depth 1, limit 8)",
+                other => other,
+            };
             build_search_advice(&format!(
                 "If available, try {tool} for the requested symbol with graph_root={root}. Keep native results for exact or incomplete matches."
             ))
@@ -186,7 +190,11 @@ fn check(env: &HookEnv, symbol: &str, tool: &'static str, deadline: Instant) -> 
                 db.get_outgoing_edges(&node.id, &[EdgeKind::Calls]).await
             }
             .map_err(|_| "unavailable")?;
-            if edges.is_empty() {
+            if edges.is_empty()
+                || edges
+                    .iter()
+                    .any(|e| e.resolved_by.is_some_and(|r| !r.is_exact()))
+            {
                 return Err("low_confidence");
             }
             if edges.len() > 8 {
@@ -370,6 +378,8 @@ mod tests {
             .as_str()
             .is_some_and(|s| s.contains("graph_root=")));
         assert!(parsed.get("permission").is_none());
+        let impact = evaluate(&event, &json!({"prompt":"impact of send_message"}), &env);
+        assert!(impact.contains("max_depth 1, limit 8"));
         let config = crate::config::get_tokensave_dir(root).join("config.json");
         let saved = std::fs::read(&config)?;
         let mut settings: Value = serde_json::from_slice(&saved)?;
