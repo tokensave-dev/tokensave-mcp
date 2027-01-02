@@ -92,7 +92,15 @@ fn advice(event: &Value, input: &Value, env: &HookEnv) -> Route {
     }
     let env = env.clone();
     let symbol = symbol.to_owned();
-    let deadline = Instant::now() + Duration::from_millis(50);
+    // Unit fixtures exercise many successful routes on a contended CI runner.
+    // They test expiry separately with an expired deadline. Integration tests
+    // and all deployed hooks keep the real 50 ms budget.
+    let budget = if cfg!(test) {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(50)
+    };
+    let deadline = Instant::now() + budget;
     // libSQL and the grant lock can block synchronously. Don't wait for
     // a slow filesystem, or let a stuck probe spawn unbounded successors.
     if BUSY.swap(true, Ordering::Acquire) {
