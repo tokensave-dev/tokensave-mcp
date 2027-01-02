@@ -785,12 +785,33 @@ fn live_init_keeps_default_git_exclusion() {
 
 fn live_init(already_ignored: bool) {
     use std::io::{BufRead, BufReader};
+    let home = tempfile::tempdir().expect("home");
+    // Run setup, the server and verification with the same Git settings.
+    // In particular a developer's global ignore must not satisfy check-ignore.
+    let isolated = |mut command: Command| {
+        command
+            .env("GIT_CONFIG_GLOBAL", home.path().join("no-global-config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("XDG_CONFIG_HOME", home.path())
+            .env_remove("GIT_TEMPLATE_DIR")
+            .env_remove("GIT_CONFIG_COUNT");
+        command
+    };
+    let fixture_git = |cwd: &Path, args: &[&str]| {
+        let status = isolated(Command::new("git"))
+            .current_dir(cwd)
+            .args(args)
+            .stdin(Stdio::null())
+            .status()
+            .expect("run Git");
+        assert!(status.success(), "git {args:?} failed");
+    };
     let workspace = tempfile::tempdir().expect("workspace");
     let repo = dunce::canonicalize(workspace.path())
         .expect("workspace path")
         .join("new repo");
     std::fs::create_dir(&repo).expect("repo");
-    git(&repo, &["init", "-q", "-b", "main"]);
+    fixture_git(&repo, &["init", "-q", "-b", "main"]);
     std::fs::write(
         repo.join("lib.rs"),
         format!("pub fn {FIXTURE_SYMBOL}() {{}}\n"),
@@ -800,12 +821,9 @@ fn live_init(already_ignored: bool) {
         std::fs::write(repo.join(".gitignore"), ".tokensave/\n").expect("ignore file");
     }
     let outside = tempfile::tempdir().expect("outside");
-    git(outside.path(), &["init", "-q", "-b", "main"]);
-    let home = tempfile::tempdir().expect("home");
-    let mut child = server(workspace.path(), home.path())
+    fixture_git(outside.path(), &["init", "-q", "-b", "main"]);
+    let mut child = isolated(server(workspace.path(), home.path()))
         .env(CHILD_LIFECYCLE_ROOT_ENV, workspace.path())
-        .env("GIT_CONFIG_GLOBAL", home.path().join("no-global-config"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .spawn()
         .expect("spawn server");
     let stderr = drain(child.stderr.take().expect("stderr"));
@@ -865,7 +883,7 @@ fn live_init(already_ignored: bool) {
     };
     assert_eq!(init["structuredContent"]["git_exclude"], expected, "{init}");
     assert_eq!(init["structuredContent"]["status"], "initialized", "{init}");
-    git(&repo, &["check-ignore", "-q", ".tokensave/tokensave.db"]);
+    fixture_git(&repo, &["check-ignore", "-q", ".tokensave/tokensave.db"]);
     assert_ne!(search["isError"], true, "{search}");
     assert!(
         search.to_string().contains("lib.rs") && search.to_string().contains(FIXTURE_SYMBOL),
